@@ -189,3 +189,67 @@ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero
 General Public License for more details.
 
 The full licence text is in [LICENSE](LICENSE).
+
+## Daily fleet report to retina-server
+
+`fleet_report.py` reads what Mender knows about each device and posts it to
+retina-server, for the admin console's fleet pages: each node's OS and
+retina-node versions, its last check-in, its poll intervals, its last update,
+its failed updates and the deployments still open for it.
+
+Nothing on the server depends on it. Registration does not read it, and a day
+it does not run costs the fleet pages a day's freshness; after 36 hours they
+fall back to what each node reports of itself.
+
+### What it asks of Mender
+
+Hosted Mender asks its customers to keep API requests down, so the script is
+built around asking for little:
+
+| | |
+|---|---|
+| How often | Once a day, by the timer. Never in a loop |
+| Inventory | Pages of 200 devices, one request a page |
+| Deployments | By deployment, never by device. A finished deployment is read once and remembered in the state file. An open one is read again only when its counts have moved since the last run |
+| Failure reasons | One log read per new failure, classified by `deploy_retry.classify` |
+| Pacing | `FLEET_REPORT_PACE_SECONDS` (0.25) between requests |
+| Budget | `FLEET_REPORT_MAX_CALLS` (2000) a run. A run that reaches it keeps what it finished and carries on at the next run |
+| `429` | Waits as long as `Retry-After` says, tries that request again, three times at most, then stops for the day |
+
+A day on which nothing moved in Mender is three requests: the inventory and
+two pages of the deployment list. Each deployment that is new or has moved
+adds a page of its devices per 20, and each new failure one log. The first run
+reads the whole deployment history, a page or two per deployment, paced and
+capped like any other.
+
+A run that cannot finish reading the deployments still posts the inventory,
+and leaves the deployment figures out; the server keeps the ones it holds.
+
+### Install
+
+On each server, set `FLEET_MENDER_TOKEN` in `backend/.env` (retina-server's
+runbook, "Mender fleet data"). Here, add to `.env`:
+
+```bash
+FLEET_REPORT_URLS=https://<api host>/api/internal/fleet/mender
+FLEET_MENDER_TOKEN=<the same token>
+```
+
+Run it once by hand without `--send`. It reads Mender, prints what it would
+send and posts nothing:
+
+```bash
+cd ~/retina/node-infra/mender-auto-accept
+set -a; . ./.env; set +a
+.venv/bin/python fleet_report.py
+```
+
+Then install the timer, which runs it with `--send` at 23:30 UTC, ahead of the
+server's nightly fleet check:
+
+```bash
+sudo cp systemd/retina-fleet-report.* /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now retina-fleet-report.timer
+journalctl -u retina-fleet-report
+```

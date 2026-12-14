@@ -1,0 +1,15 @@
+[Unit]
+Description=Report the Mender fleet to retina-server once a day
+
+[Timer]
+# Once a day, and deliberately no more often. Nothing reads this faster than
+# the server's nightly fleet check, which runs at 00:01 UTC; 23:30 puts a
+# fresh reading in front of it. Every run costs Mender requests, and hosted
+# Mender asks us to keep those down.
+OnCalendar=*-*-* 23:30:00 UTC
+RandomizedDelaySec=5min
+# A host that was off at 23:30 runs it once when it comes back.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
