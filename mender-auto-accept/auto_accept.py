@@ -11,6 +11,9 @@ reports (via the wizard_pending inventory attribute) that this is genuinely
 a first-run wizard pass — otherwise an in-service node whose key merely
 rotated would get force-updated and rebooted unexpectedly.
 
+A device whose identity names another device_type (desktop nodes, which run only
+the auth daemon) is accepted so it can register, but never queued for an OS update.
+
 Only stable releases (vX.X.X) are considered — RC, dev, beta etc. are filtered out.
 
 Environment variables:
@@ -95,6 +98,26 @@ def get_node_id(device: dict) -> str | None:
         identity = auth_set.get("identity_data", {})
         if "node_id" in identity:
             return identity["node_id"]
+    return None
+
+
+def no_os_deployment_reason(device: dict) -> str | None:
+    """Why this device must never be queued for an OS deployment, or None if it may be.
+
+    Desktop nodes name their platform in identity (device_type=desktop-macos-arm64
+    and the like). They run only the Mender auth daemon, so they need accepting to
+    register, but they never send inventory and cannot take DEVICE_TYPE's OS image.
+    Read like node_id: top-level identity_data first, then the auth sets. A device
+    with no device_type in identity (every Pi) keeps the normal path.
+    """
+    identities = [device.get("identity_data") or {}]
+    identities += [auth_set.get("identity_data") or {} for auth_set in device.get("auth_sets", [])]
+    for identity in identities:
+        if "device_type" in identity:
+            device_type = identity["device_type"]
+            if device_type == DEVICE_TYPE:
+                return None
+            return f"identity device_type {device_type!r} is not {DEVICE_TYPE}"
     return None
 
 
@@ -367,6 +390,7 @@ def main() -> int:
             skipped += 1
             continue
 
+        no_deploy_reason = no_os_deployment_reason(device)
         for auth_set in device.get("auth_sets", []):
             if auth_set["status"] == "pending":
                 try:
@@ -377,7 +401,10 @@ def main() -> int:
                     # same node_id/new keypair) are queued too, but gated in
                     # deploy_if_outdated() on whether they're actually running
                     # the first-time wizard — see requires_wizard_check.
-                    if device_id not in pending_deploys:
+                    # Devices of another platform are never queued.
+                    if no_deploy_reason:
+                        print(f"  {node_id or device_id} accepted without an OS deployment: {no_deploy_reason}")
+                    elif device_id not in pending_deploys:
                         pending_deploys[device_id] = {
                             "node_id": node_id,
                             "requires_wizard_check": device_id in reauth_device_ids,

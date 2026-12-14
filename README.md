@@ -53,6 +53,7 @@ Edit `.env`:
 | `MENDER_PAT` | Yes | Personal Access Token from Mender UI |
 | `MENDER_SERVER` | No | Default: `https://hosted.mender.io` |
 | `NODE_ID_PREFIX` | No | Only accept nodes with this prefix (e.g., `ret`) |
+| `DEVICE_TYPE` | No | Default: `pi5-v3-arm64`. Device type of the OS artifacts deployed to newly accepted nodes |
 
 ### How it works
 
@@ -60,6 +61,9 @@ Edit `.env`:
 2. Script fetches pending devices from Mender API
 3. Filters by `node_id` prefix (if configured)
 4. Accepts matching devices
+5. Deploys the latest stable OS artifact to each newly accepted node that is behind it
+
+Desktop RETINA nodes send a `device_type` in their Mender identity that differs from `DEVICE_TYPE` (for example `desktop-macos-arm64`). They are still accepted, because node registration needs an accepted Mender device, but they never get an OS deployment. The script does not wait for their `artifact_name` either, since they run only the Mender auth daemon and send no inventory. Nodes without a `device_type` in their identity, such as every Pi, are handled as described in the steps above.
 
 
 ## Failed-deployment retry
