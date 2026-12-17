@@ -36,8 +36,8 @@ def mender(table, **kw):
     return fr.Mender(session=Scripted(table), sleep=kw.get("sleep", lambda s: None))
 
 
-def state():
-    return {"done": [], "counted": {}, "open": {}, "devices": {}}
+def state(complete=False):
+    return {"complete": complete, "done": [], "counted": {}, "open": {}, "devices": {}}
 
 
 def deployment(dep_id, status="finished", artifact="owl-os-pi5-v0.20.0"):
@@ -232,12 +232,126 @@ def test_a_reply_without_counts_has_its_list_read_every_run():
 
 
 def test_the_list_is_left_at_the_first_page_with_nothing_new():
-    s = state()
+    s = state(complete=True)
     s["done"] = [f"d{i}" for i in range(40)]
     pages = {1: [deployment(f"d{i}") for i in range(20)], 2: [deployment(f"d{i}") for i in range(20, 40)]}
     m = mender({"v1/deployments/deployments": lambda page: Reply(pages.get(page, []))})
     fr.read_deployments(m, s, no_reason)
     assert m.session.asked == [("v1/deployments/deployments", 1)]
+
+
+def history(n):
+    """n finished deployments, newest first, one device each, as Mender pages them."""
+    deps = [deployment(f"d{i:03}") for i in range(n)]
+    table = {"v1/deployments/deployments": lambda page: Reply(deps[(page - 1) * 20: page * 20])}
+    for dep in deps:
+        table[f"v1/deployments/deployments/{dep['id']}/devices/list"] = [part("dev-a", "success")]
+    return table
+
+
+def test_a_first_run_cut_short_is_finished_by_the_next_and_not_taken_for_complete(monkeypatch):
+    """A page with nothing new only means the rest is read once a run has reached
+    the end of the list. Before that, the older pages have never been read."""
+    s, table = state(), history(100)
+    monkeypatch.setattr(fr, "MAX_CALLS", 50)
+    with pytest.raises(fr.Stopped, match="budget"):
+        fr.read_deployments(mender(table), s, no_reason)
+    assert 20 < len(s["done"]) < 100 and s["complete"] is False
+    cut_short_at = len(s["done"])
+
+    # The next run: page one is all done already, and it must not stop there.
+    monkeypatch.setattr(fr, "MAX_CALLS", 2000)
+    second = mender(table)
+    fr.read_deployments(second, s, no_reason)
+    assert len(s["done"]) == 100 and s["complete"] is True
+    assert s["devices"]["dev-a"]["total"] == 100
+    assert ("v1/deployments/deployments", 5) in second.session.asked
+    # It read only what the first had not: one request each, plus the list.
+    lists = [path for path, _ in second.session.asked if path.endswith("devices/list")]
+    assert len(lists) == 100 - cut_short_at
+
+    # Caught up, a quiet day is the first page and no more.
+    third = mender(table)
+    fr.read_deployments(third, s, no_reason)
+    assert third.session.asked == [("v1/deployments/deployments", 1)]
+    assert s["devices"]["dev-a"]["total"] == 100
+
+
+def test_a_run_cut_short_after_catching_up_pages_the_whole_list_next_time(monkeypatch):
+    s, table = state(complete=True), history(40)
+    s["done"] = [f"d{i:03}" for i in range(20, 40)]
+    monkeypatch.setattr(fr, "MAX_CALLS", 5)
+    with pytest.raises(fr.Stopped):
+        fr.read_deployments(mender(table), s, no_reason)
+    assert s["complete"] is False
+
+    monkeypatch.setattr(fr, "MAX_CALLS", 2000)
+    fr.read_deployments(mender(table), s, no_reason)
+    assert len(s["done"]) == 40 and s["complete"] is True
+
+
+def test_a_state_file_from_before_runs_were_marked_complete_is_read_to_the_end(monkeypatch, tmp_path):
+    """An older file has no such mark, and may be from a run cut short."""
+    old = tmp_path / "state.json"
+    old.write_text('{"done": ["d000"], "counted": {}, "open": {}, "devices": {}}')
+    monkeypatch.setattr(fr, "STATE_FILE", str(old))
+    loaded = fr.load_state()
+    assert loaded["complete"] is False and loaded["done"] == ["d000"]
+
+    fr.save_state({**loaded, "complete": True})
+    assert fr.load_state()["complete"] is True
+
+
+def test_a_failure_with_no_log_is_counted_with_a_reason_and_does_not_stop_the_run():
+    s = state()
+    table = {
+        "v1/deployments/deployments": [deployment("a"), deployment("b")],
+        "v1/deployments/deployments/a/devices/list": [part("dev-a", "failure")],
+        "v1/deployments/deployments/a/devices/dev-a/log": lambda page: Reply(status=404),
+        "v1/deployments/deployments/b/devices/list": [part("dev-a", "success", "2026-12-01T00:00:00Z")],
+    }
+    m = mender(table)
+    fr.read_deployments(m, s, fr.failure_reason(m))
+
+    assert s["done"] == ["a", "b"] and s["complete"] is True
+    assert s["devices"]["dev-a"]["failed"] == 1
+    assert s["devices"]["dev-a"]["failure"]["reason"] == "could not read the deployment log"
+
+    # And the day after, nothing is stuck on it.
+    again = mender(table)
+    fr.read_deployments(again, s, fr.failure_reason(again))
+    assert again.session.asked == [("v1/deployments/deployments", 1)]
+
+
+def test_a_log_that_fails_any_other_way_still_stops_the_run():
+    s = state()
+    table = {
+        "v1/deployments/deployments": [deployment("a")],
+        "v1/deployments/deployments/a/devices/list": [part("dev-a", "failure")],
+        "v1/deployments/deployments/a/devices/dev-a/log": lambda page: Reply(status=500),
+    }
+    m = mender(table)
+    with pytest.raises(fr.Stopped, match="HTTP 500"):
+        fr.read_deployments(m, s, fr.failure_reason(m))
+    assert s["done"] == [] and s["devices"] == {}
+
+
+def test_an_open_deployment_deleted_from_mender_is_let_go_and_what_it_counted_stands():
+    s = state(complete=True)
+    s["counted"] = {"gone": ["dev-a"]}
+    s["open"] = {"gone": {"counts": {"pending": 1}, "parts": []}}
+    s["devices"] = {"dev-a": {"total": 1, "failed": 0, "last": None, "failure": None}}
+    table = {
+        "v1/deployments/deployments": [],
+        "v1/deployments/deployments/gone": lambda page: Reply(status=404),
+    }
+    fr.read_deployments(mender(table), s, no_reason)
+
+    assert s["counted"] == {} and s["open"] == {} and s["done"] == ["gone"]
+    assert s["devices"]["dev-a"]["total"] == 1 and s["complete"] is True
+    again = mender(table)
+    fr.read_deployments(again, s, no_reason)
+    assert again.session.asked == [("v1/deployments/deployments", 1)]
 
 
 def test_a_429_is_waited_out_for_as_long_as_it_asks():
@@ -303,7 +417,7 @@ def test_a_device_carries_its_deployments_only_from_a_complete_reading():
     assert (none["deployments_total"], none["deployments_failed"], none["last_deployment"]) == (0, 0, None)
 
 
-def test_post_sends_batches_of_at_most_500_with_the_token(monkeypatch):
+def test_post_sends_batches_of_at_most_250_with_the_token(monkeypatch):
     monkeypatch.setattr(fr, "REPORT_URLS", ["https://a.example/api/internal/fleet/mender"])
     monkeypatch.setattr(fr, "REPORT_TOKEN", "t" * 40)
     sent = []
@@ -315,7 +429,7 @@ def test_post_sends_batches_of_at_most_500_with_the_token(monkeypatch):
 
     devices = [{"mender_device_id": f"d{i}"} for i in range(1201)]
     assert fr.post(devices, "2026-12-14T20:00:00Z", session=Session()) is True
-    assert [n for _, n, _, _ in sent] == [500, 500, 201]
+    assert [n for _, n, _, _ in sent] == [250, 250, 250, 250, 201]
     assert {auth for _, _, auth, _ in sent} == {"Bearer " + "t" * 40}
 
 

@@ -59,8 +59,9 @@ STATE_FILE = os.environ.get("FLEET_REPORT_STATE_FILE", os.path.join(_STATE_DIR, 
 INVENTORY_PAGE = 200
 # The deployments endpoints refuse a larger page on this tenant.
 DEPLOYMENT_PAGE = 20
-# The most devices the server takes in one request.
-BATCH = 500
+# Devices in one request. The server takes up to 500, but its nginx refuses a
+# body over 1 MiB, and a device with its deployments can run past 2 kB.
+BATCH = 250
 MAX_RETRY_AFTER = 300
 MAX_429_RETRIES = 3
 SOURCE = f"fleet-report@{socket.gethostname()}"[:128]
@@ -85,9 +86,14 @@ class Mender:
         self.sleep = sleep
         self.calls = 0
 
-    def request(self, method: str, path: str, **kwargs):
+    def request(self, method: str, path: str, missing_ok: bool = False, **kwargs):
         """One request, obeying 429. Raises Stopped rather than return a guess:
-        a deployment half read must not be remembered as read."""
+        a deployment half read must not be remembered as read.
+
+        With missing_ok, a 404 is an answer and comes back as None. Mender
+        keeps no log for some failures and deployments can be deleted; a run
+        that stopped on one of those would stop at the same place every day.
+        """
         for _ in range(MAX_429_RETRIES + 1):
             if self.calls >= MAX_CALLS:
                 raise Stopped(f"reached this run's budget of {MAX_CALLS} Mender requests")
@@ -102,6 +108,8 @@ class Mender:
             if resp.status_code == 429:
                 self.sleep(retry_after(resp.headers.get("Retry-After")))
                 continue
+            if resp.status_code == 404 and missing_ok:
+                return None
             if resp.status_code >= 400:
                 raise Stopped(f"{path}: HTTP {resp.status_code}")
             return resp
@@ -232,10 +240,17 @@ def read_deployments(mender: Mender, state: dict, reason_for) -> dict[str, list[
     """Read every deployment not yet remembered as done, and return each
     device's open parts.
 
-    The list is paged newest first and left at the first page that holds
-    nothing new. A deployment can stay open for months, far down that list, so
-    the ones remembered as open are then read by id.
+    The list is paged newest first. Once a run has read it to the end, later
+    runs leave it at the first page that holds nothing new. Until then every
+    page is read: a first run cut short has read the newest pages and not the
+    older ones, so a page with nothing new says nothing about the pages after
+    it. A deployment can stay open for months, far down the list, so the ones
+    remembered as open are then read by id.
     """
+    caught_up = state["complete"]
+    # Not caught up again until this run reaches the end. A run that stops
+    # part-way leaves it so, and the next one pages the whole list.
+    state["complete"] = False
     done = set(state["done"])
     read: set[str] = set()
     open_parts: dict[str, list[dict]] = {}
@@ -266,14 +281,23 @@ def read_deployments(mender: Mender, state: dict, reason_for) -> dict[str, list[
 
     for page in mender.pages("GET", "v1/deployments/deployments", DEPLOYMENT_PAGE, sort="desc"):
         fresh = [d for d in page if isinstance(d, dict) and d.get("id") and d["id"] not in done]
-        if page and not fresh:
+        if caught_up and page and not fresh:
             break
         for deployment in fresh:
             read_one(deployment)
     for dep_id in [d for d in state["counted"] if d not in read]:
-        deployment = mender.request("GET", f"v1/deployments/deployments/{dep_id}").json()
+        found = mender.request("GET", f"v1/deployments/deployments/{dep_id}", missing_ok=True)
+        if found is None:
+            # Deleted from Mender while still open. What was counted stands;
+            # there is nothing more to read of it, today or any other day.
+            state["done"].append(dep_id)
+            del state["counted"][dep_id]
+            state["open"].pop(dep_id, None)
+            continue
+        deployment = found.json()
         if isinstance(deployment, dict) and deployment.get("id") == dep_id:
             read_one(deployment)
+    state["complete"] = True
     return open_parts
 
 
@@ -281,9 +305,11 @@ def failure_reason(mender: Mender):
     """Why a device failed a deployment, in deploy_retry's own words, so the
     fleet pages and the retry agree."""
     def reason_for(deployment_id: str, device_id: str) -> str | None:
-        log = mender.request(
-            "GET", f"v1/deployments/deployments/{deployment_id}/devices/{device_id}/log").text
-        return deploy_retry.classify(log)[1]
+        # No log is an answer too, as deploy_retry.device_log treats it, and
+        # classify has a reason for it.
+        found = mender.request(
+            "GET", f"v1/deployments/deployments/{deployment_id}/devices/{device_id}/log", missing_ok=True)
+        return deploy_retry.classify(found.text if found is not None else None)[1]
     return reason_for
 
 
@@ -309,7 +335,8 @@ def load_state() -> dict:
             state = json.load(f)
     except (OSError, ValueError):
         state = {}
-    return {"done": list(state.get("done") or []),
+    return {"complete": state.get("complete") is True,
+            "done": list(state.get("done") or []),
             "counted": dict(state.get("counted") or {}),
             "open": dict(state.get("open") or {}),
             "devices": dict(state.get("devices") or {})}

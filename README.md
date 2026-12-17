@@ -214,6 +214,7 @@ built around asking for little:
 | Failure reasons | One log read per new failure, classified by `deploy_retry.classify` |
 | Pacing | `FLEET_REPORT_PACE_SECONDS` (0.25) between requests |
 | Budget | `FLEET_REPORT_MAX_CALLS` (2000) a run. A run that reaches it keeps what it finished and carries on at the next run |
+| No log, or gone | A failure Mender has no log for is counted, with "could not read the deployment log" as its reason. An open deployment deleted from Mender is let go. Neither stops a run |
 | `429` | Waits as long as `Retry-After` says, tries that request again, three times at most, then stops for the day |
 
 A day on which nothing moved in Mender is three requests: the inventory and
@@ -236,13 +237,21 @@ FLEET_MENDER_TOKEN=<the same token>
 ```
 
 Run it once by hand without `--send`. It reads Mender, prints what it would
-send and posts nothing:
+send and posts nothing. Point it at the state file the timer will use, or the
+timer's first run reads the whole deployment history a second time:
 
 ```bash
 cd ~/retina/node-infra/mender-auto-accept
 set -a; . ./.env; set +a
-.venv/bin/python fleet_report.py
+sudo mkdir -p /var/lib/retina-fleet-report
+sudo -E FLEET_REPORT_STATE_FILE=/var/lib/retina-fleet-report/fleet_report_state.json \
+  .venv/bin/python fleet_report.py
 ```
+
+If that run stops early (the request budget, or Mender rate limiting), it says
+so and keeps what it read. Run it again, or leave it to the timer: every run
+carries on from where the last stopped, and none reports deployment figures
+until one has read the list to its end.
 
 Then install the timer, which runs it with `--send` at 23:30 UTC, ahead of the
 server's nightly fleet check:
