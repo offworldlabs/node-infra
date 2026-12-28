@@ -1,0 +1,25 @@
+[Unit]
+Description=Report what Mender knows about each device to retina-server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# --send posts to the servers in FLEET_REPORT_URLS. Without it the pass reads
+# Mender, prints what it would send and posts nothing: run it that way by hand
+# first.
+ExecStart=/root/retina/node-infra/mender-auto-accept/.venv/bin/python /root/retina/node-infra/mender-auto-accept/fleet_report.py --send
+EnvironmentFile=/root/retina/node-infra/mender-auto-accept/.env
+
+# Security hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=no
+PrivateTmp=yes
+# Which deployments have been read is what keeps a daily run to a handful of
+# Mender requests. Losing the file costs one long first run again, paced and
+# capped as the first was, and counts nothing twice on the servers: a run
+# sends each device's totals whole.
+#
+# fleet_report.py reads systemd's STATE_DIRECTORY for itself.
+StateDirectory=retina-fleet-report
